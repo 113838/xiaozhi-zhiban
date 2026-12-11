@@ -207,6 +207,144 @@ fail_stop:
     return -1;
 }
 
+/* ---- 本地音乐播放 (SD 卡长音轨) ----
+ * 复用上面的 mp_* 符号缓存, 但生命期模型与提示音完全不同: 提示音的监控
+ * 线程最多 30s 必退, 播完即 stop+close; 音乐要一直占着 music_player 服务
+ * 直到播完或被叫停, 否则每首歌都只能响 30 秒。故这里单独维护"当前曲目"
+ * 句柄 + 一条播完监控线程。
+ * 红线同上: 只经库函数调用, 绝不发裸 RPC(1001 close 裸发曾致服务死亡)。 */
+
+static volatile int g_music_playing = 0;
+static pthread_mutex_t g_music_mu = PTHREAD_MUTEX_INITIALIZER;
+static void *g_music_mp = NULL; /* 当前曲目 handle, 受 g_music_mu 保护 */
+static char g_music_path[512] = {0};
+
+int platform_music_is_playing(void)
+{
+    return g_music_playing;
+}
+
+const char *platform_music_current(void)
+{
+    return g_music_path;
+}
+
+int platform_music_stop(void)
+{
+    if (mp_api_resolve() != 0)
+        return -1;
+
+    pthread_mutex_lock(&g_music_mu);
+    void *mp = g_music_mp;
+    g_music_mp = NULL; /* 先摘句柄: 监控线程据此判断"已不归我管" */
+    g_music_playing = 0;
+    g_music_path[0] = '\0';
+    pthread_mutex_unlock(&g_music_mu);
+
+    if (!mp)
+        return -1;
+
+    s_f_stop(mp);
+    s_f_close(mp); /* 内含 stop_service, music_player 进程随之退出 */
+    PLOG_I("PW", "音乐已停止");
+    return 0;
+}
+
+static void *music_monitor_thread(void *arg)
+{
+    void *mp = arg;
+    int prev = -1;
+    int stagnant = 0;
+
+    /* 40 分钟硬上限只是兜底: 真正退出条件有三个 —— 用户叫停、换曲、
+     * 播放位置连续 6 秒不动(播完引擎归位)。不用 cur>=total 判定, 原因同
+     * 提示音: music_player 报的 total 对部分文件偏短, 到点即停会截尾巴 */
+    for (int i = 0; i < 2400; i++)
+    {
+        usleep(1000 * 1000);
+        if (!s_f_cur)
+            break;
+
+        pthread_mutex_lock(&g_music_mu);
+        if (g_music_mp != mp) /* 已停止或换曲, 句柄不归本线程管了 */
+        {
+            pthread_mutex_unlock(&g_music_mu);
+            return NULL;
+        }
+        int cur = s_f_cur(mp); /* RPC 很短, 持锁调用以避开与 close 的竞争 */
+        pthread_mutex_unlock(&g_music_mu);
+
+        if (cur == prev && cur > 0)
+            stagnant++;
+        else
+            stagnant = 0;
+        prev = cur;
+
+        if (stagnant >= 6)
+        {
+            PLOG_I("PW", "音乐播完: %s", g_music_path);
+            break;
+        }
+    }
+
+    platform_music_stop();
+    return NULL;
+}
+
+int platform_music_play(const char *path)
+{
+    if (!path || path[0] == '\0')
+        return -1;
+    if (access(path, R_OK) != 0)
+    {
+        PLOG_W("PW", "音乐文件不可读: %s", path);
+        return -1;
+    }
+    if (mp_api_resolve() != 0)
+        return -1;
+
+    /* 先停旧曲: 同一时刻只允许一路音乐, 否则两路同时出声且旧句柄泄漏 */
+    platform_music_stop();
+
+    void *mp = s_f_open();
+    if (!mp)
+    {
+        PLOG_W("PW", "mp_open 失败(音乐): %s", path);
+        return -1;
+    }
+
+    /* music_player 的 URL 校验要求 file:// 前缀(M2 §5.3 check_url 家族) */
+    char url[1100];
+    snprintf(url, sizeof(url), "file://%s", path);
+    if (s_f_set(mp, url) < 0 || s_f_play(mp) < 0)
+    {
+        PLOG_W("PW", "音乐 mp_set_file/mp_play 失败: %s", path);
+        s_f_close(mp);
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_music_mu);
+    g_music_mp = mp;
+    g_music_playing = 1;
+    strncpy(g_music_path, path, sizeof(g_music_path) - 1);
+    pthread_mutex_unlock(&g_music_mu);
+
+    PLOG_I("PW", "音乐起播: %s", path);
+
+    pthread_t tid;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 32 * 1024);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&tid, &attr, music_monitor_thread, mp) != 0)
+    {
+        /* 起不来不影响出声, 只是播完不自动回收 —— 用户叫停仍可正常回收 */
+        PLOG_W("PW", "音乐监控线程创建失败, 播完需手动停止");
+    }
+    pthread_attr_destroy(&attr);
+    return 0;
+}
+
 /* ---- 优雅关机 ---- */
 
 /**

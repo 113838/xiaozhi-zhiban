@@ -64,6 +64,35 @@ int platform_media_play_file(const char *path);
  */
 int platform_media_is_playing(void);
 
+/**
+ * @brief 播放 SD 卡上的本地音乐（长音轨，非提示音）
+ *
+ * 与 platform_media_play_file 的区别是"生命期"：提示音只有几秒，播完即
+ * stop+close；音乐是 3~5 分钟的长音轨，必须能被用户随时打断、能换曲，
+ * 且不能在播完前把 music_player 服务关掉（否则每首歌只能响 30 秒）。
+ * 同一时刻只保留一路音乐，重复调用会先停旧曲再起新曲。
+ *
+ * @param path 文件绝对路径（如 /mnt/card/xxx.flac），不存在返回 -1
+ * @return 0=已起播（同步确认 mp_play 成功），-1=失败
+ */
+int platform_music_play(const char *path);
+
+/**
+ * @brief 停止当前音乐并释放 music_player 服务（内含 stop_service）
+ * @return 0=已停止，-1=当前没有在播或停止失败
+ */
+int platform_music_stop(void);
+
+/**
+ * @brief 音乐是否在播（起播成功置位，停止/播完清零）
+ */
+int platform_music_is_playing(void);
+
+/**
+ * @brief 当前在播曲目的绝对路径（未在播返回空串）
+ */
+const char *platform_music_current(void);
+
 #ifdef __cplusplus
 }
 #endif

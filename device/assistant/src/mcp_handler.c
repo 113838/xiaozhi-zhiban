@@ -192,6 +192,66 @@ static int find_int(const char *json, size_t len, const char *key, int default_v
 }
 
 /**
+ * @brief 把文本转义成可安全嵌入 JSON 字符串的形式
+ *
+ * 工具回复里会出现歌名、文件路径等外部字符串, 理论上可能带引号或反斜杠;
+ * 一旦原样塞进 JSON, 云端解析失败会直接断连(同 2026-08-30 截断事故形态),
+ * 所以统一在这里转义, 各工具不必逐处操心。
+ *
+ * @return out 中的字节数
+ */
+static int json_escape_into(const char *in, char *out, size_t out_sz)
+{
+    size_t k = 0;
+    if (out_sz == 0)
+        return 0;
+    for (const char *p = in; *p; p++)
+    {
+        unsigned char c = (unsigned char)*p;
+        const char *rep = NULL;
+        switch (c)
+        {
+        case '"':
+            rep = "\\\"";
+            break;
+        case '\\':
+            rep = "\\\\";
+            break;
+        case '\n':
+            rep = "\\n";
+            break;
+        case '\r':
+            rep = "\\r";
+            break;
+        case '\t':
+            rep = "\\t";
+            break;
+        default:
+            break;
+        }
+        if (rep)
+        {
+            if (k + 2 >= out_sz)
+                break;
+            out[k++] = rep[0];
+            out[k++] = rep[1];
+        }
+        else if (c < 0x20)
+        {
+            continue; /* 其余控制字符直接丢弃 */
+        }
+        else
+        {
+            if (k + 1 >= out_sz)
+                break;
+            out[k++] = (char)c;
+        }
+    }
+    out[k] = '\0';
+    return (int)k;
+}
+
+/**
  * @brief 发送MCP成功响应
  * @param mcp MCP处理器实例指针
  * @param id 请求ID
@@ -202,10 +262,15 @@ static void send_mcp_response(mcp_handler_t *mcp, int64_t id, const char *text)
     if (!mcp->send_json)
         return;
 
-    char json[1024];
+    char esc[1200];
+    json_escape_into(text, esc, sizeof(esc));
+
+    char json[2048];
     int n = snprintf(json, sizeof(json),
                      "{\"type\":\"mcp\",\"payload\":{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"%s\"}]}}}",
-                     (long long)id, text);
+                     (long long)id, esc);
+    if (n >= (int)sizeof(json) - 1)
+        PLOG_E("MCP", "响应被截断(%d), JSON 非法!", n);
 
     mcp->send_json(json, n, mcp->user_data);
 }
@@ -222,10 +287,15 @@ static void send_mcp_error(mcp_handler_t *mcp, int64_t id, int code, const char 
     if (!mcp->send_json)
         return;
 
-    char json[1024];
+    char esc[1200];
+    json_escape_into(message, esc, sizeof(esc));
+
+    char json[2048];
     int n = snprintf(json, sizeof(json),
                      "{\"type\":\"mcp\",\"payload\":{\"jsonrpc\":\"2.0\",\"id\":%lld,\"error\":{\"code\":%d,\"message\":\"%s\"}}}",
-                     (long long)id, code, message);
+                     (long long)id, code, esc);
+    if (n >= (int)sizeof(json) - 1)
+        PLOG_E("MCP", "错误响应被截断(%d), JSON 非法!", n);
 
     mcp->send_json(json, n, mcp->user_data);
 }
@@ -306,6 +376,239 @@ static int inject_key_repeat(int key_code, int count)
     }
     PLOG_I("MCP", "inject_key_repeat: code=%d count=%d", key_code, count);
     return 0;
+}
+
+/* ---- SD 卡本地曲库检索 ----
+ * 卡里的文件是"歌手 - 歌名.flac"这种自由命名, 云端模型给的查询却是
+ * "挪威的森林"这类短串, 所以用"原串子串 + 去分隔符小写子串"两路匹配:
+ *   中文查询(斑马)      -> 原串子串命中 "宋冬野 - 斑马，斑马.flac"
+ *   英文查询(take me)   -> 归一化后命中 "Michael... - Take Me To Your Heart.flac"
+ * 扫描深度与条目数都封顶: MCP 线程同时还要处理音量/关机指令, 不能被一个
+ * 塞了几千首歌的卡拖住。 */
+
+#define MUSIC_ROOT "/mnt/card"
+#define MUSIC_SCAN_MAX 4000
+#define MUSIC_LIST_MAX 10
+
+typedef struct
+{
+    char query_raw[256];
+    char query_norm[256];
+    char best_path[512];
+    char best_name[160];
+    int best_score;
+    int matches;
+} music_search_t;
+
+static int audio_ext_ok(const char *name)
+{
+    static const char *const exts[] = {".flac", ".mp3", ".wav", ".m4a",
+                                       ".aac", ".ogg", ".ape", ".wma", NULL};
+    size_t n = strlen(name);
+    for (int i = 0; exts[i]; i++)
+    {
+        size_t e = strlen(exts[i]);
+        if (n <= e)
+            continue;
+        const char *tail = name + n - e;
+        int same = 1;
+        for (size_t k = 0; k < e; k++)
+        {
+            char a = tail[k], b = exts[i][k];
+            if (a >= 'A' && a <= 'Z')
+                a = (char)(a - 'A' + 'a');
+            if (a != b)
+            {
+                same = 0;
+                break;
+            }
+        }
+        if (same)
+            return 1;
+    }
+    return 0;
+}
+
+/* 归一化: 丢掉空白与常见分隔符, ASCII 转小写, 截断到 out_sz-1 */
+static void music_norm(const char *in, char *out, size_t out_sz)
+{
+    size_t j = 0;
+    for (const char *p = in; *p && j + 1 < out_sz; p++)
+    {
+        char c = *p;
+        if (c <= 0x20 || c == '-' || c == '_' || c == '.' || c == ',' ||
+            c == '\'' || c == '(' || c == ')' || c == '[' || c == ']')
+            continue;
+        if (c >= 'A' && c <= 'Z')
+            c = (char)(c - 'A' + 'a');
+        out[j++] = c;
+    }
+    out[j] = '\0';
+}
+
+static void music_scan_dir(const char *dir, int depth, music_search_t *ms)
+{
+    if (depth > 3 || ms->matches >= MUSIC_SCAN_MAX)
+        return;
+
+    DIR *d = opendir(dir);
+    if (!d)
+        return;
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL)
+    {
+        if (ent->d_name[0] == '.')
+            continue;
+        /* 卷信息目录是系统生成的, 里面没有歌, 且递归进去可能被权限拖慢 */
+        if (strncmp(ent->d_name, "System Volume", 13) == 0)
+            continue;
+
+        char path[640];
+        snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
+        struct stat st;
+        if (stat(path, &st) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode))
+        {
+            music_scan_dir(path, depth + 1, ms);
+            continue;
+        }
+        if (!audio_ext_ok(ent->d_name))
+            continue;
+        if (ms->matches >= MUSIC_SCAN_MAX)
+            break;
+
+        char fn_norm[256];
+        music_norm(ent->d_name, fn_norm, sizeof(fn_norm));
+
+        int hit = 0;
+        if (ms->query_raw[0] && strstr(ent->d_name, ms->query_raw))
+            hit = 1;
+        else if (ms->query_norm[0] && strstr(fn_norm, ms->query_norm))
+            hit = 1;
+        if (!hit)
+            continue;
+
+        ms->matches++;
+
+        /* 排序偏好: 名字越短越可能是正主("挪威的森林.flac" 胜过
+         * "...挪威的森林 现场版 2019.flac"); 以查询打头的再加一档 */
+        int score = 1000 - (int)strlen(ent->d_name);
+        size_t qn = strlen(ms->query_norm);
+        if (qn > 0 && strncmp(fn_norm, ms->query_norm, qn) == 0 &&
+            strlen(fn_norm) - qn <= 8)
+            score += 500;
+
+        if (score > ms->best_score)
+        {
+            ms->best_score = score;
+            strncpy(ms->best_path, path, sizeof(ms->best_path) - 1);
+            strncpy(ms->best_name, ent->d_name, sizeof(ms->best_name) - 1);
+        }
+    }
+    closedir(d);
+}
+
+/**
+ * @brief 在卡里按名字找一首歌
+ * @return 0=找到(out_path/out_name 有效), -1=没找到
+ */
+static int card_find_track(const char *query, char *out_path, size_t path_sz,
+                           char *out_name, size_t name_sz, int *out_matches)
+{
+    static music_search_t ms; /* MCP 线程单线程调用, 静态化省 1KB 栈 */
+
+    memset(&ms, 0, sizeof(ms));
+    strncpy(ms.query_raw, query, sizeof(ms.query_raw) - 1);
+    music_norm(query, ms.query_norm, sizeof(ms.query_norm));
+
+    if (ms.query_raw[0] == '\0' && ms.query_norm[0] == '\0')
+        return -1;
+
+    music_scan_dir(MUSIC_ROOT, 0, &ms);
+
+    if (out_matches)
+        *out_matches = ms.matches;
+    if (ms.matches == 0 || ms.best_path[0] == '\0')
+        return -1;
+
+    snprintf(out_path, path_sz, "%s", ms.best_path);
+    if (out_name)
+        snprintf(out_name, name_sz, "%s", ms.best_name);
+    return 0;
+}
+
+/* 去掉扩展名, 只留歌名供回复用(如 "宋冬野 - 董小姐") */
+static void music_title(const char *file, char *out, size_t out_sz)
+{
+    snprintf(out, out_sz, "%s", file);
+    char *dot = strrchr(out, '.');
+    if (dot && dot != out)
+        *dot = '\0';
+}
+
+/* 歌单收集的累积器: 同样靠"MCP 单线程调用"这个前提静态化 */
+static char (*g_list_names)[96];
+static int g_list_max;
+static int g_list_count;
+static int g_list_total;
+
+static void music_list_dir(const char *dir, int depth)
+{
+    if (depth > 3)
+        return;
+
+    DIR *d = opendir(dir);
+    if (!d)
+        return;
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL)
+    {
+        if (ent->d_name[0] == '.')
+            continue;
+        if (strncmp(ent->d_name, "System Volume", 13) == 0)
+            continue;
+
+        char path[640];
+        snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
+        struct stat st;
+        if (stat(path, &st) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode))
+        {
+            music_list_dir(path, depth + 1);
+            continue;
+        }
+        if (!audio_ext_ok(ent->d_name))
+            continue;
+
+        g_list_total++;
+        if (g_list_count >= g_list_max)
+            continue;
+        music_title(ent->d_name, g_list_names[g_list_count], 96);
+        g_list_count++;
+    }
+    closedir(d);
+}
+
+/**
+ * @brief 列出卡里前 N 首歌名(供"你会唱什么歌"类提问)
+ * @return 收集到的条数, 同时把总曲目数写入 out_total
+ */
+static int card_list_tracks(char out_names[][96], int max, int *out_total)
+{
+    g_list_names = out_names;
+    g_list_max = max;
+    g_list_count = 0;
+    g_list_total = 0;
+
+    music_list_dir(MUSIC_ROOT, 0);
+
+    if (out_total)
+        *out_total = g_list_total;
+    return g_list_count;
 }
 
 static int exec_tool(mcp_handler_t *mcp, const char *name, const char *args_json, size_t args_len, char *result, int result_size)
@@ -589,21 +892,126 @@ static int exec_tool(mcp_handler_t *mcp, const char *name, const char *args_json
     /* 列出所有可用的MCP工具 */
     if (strcmp(name, "self.get_mcp_tools") == 0)
     {
+        /* 只是"你有哪些工具"的兜底答复, 权威清单是 tools/list。用紧凑写法
+         * 才能在 512 字节内列全 —— 原先的长描述在 512 处被截断, 尾部工具
+         * (含屏控/关机)从来没被报出来过 */
         snprintf(result, result_size,
-                 "Available MCP tools: "
-                 "1.self.get_device_status - Get device status (volume%%,battery,CPU,memory); "
-                 "2.self.audio_speaker.volume_up - Increase volume by one step (shows native volume bar); "
-                 "3.self.audio_speaker.volume_down - Decrease volume by one step (shows native volume bar); "
-                 "4.self.get_system_info - Get system info; "
-                 "5.self.clean_junk - Clean temp files and drop caches; "
-                 "6.self.get_mcp_tools - List all MCP tools; "
-                 "7.self.reboot - Restart device, ONLY for explicit 重启/重新启动 requests (user only); "
-                 "8.self.poweroff - Power off / shut down, for 关机/关闭/不玩了 requests, native shutdown animation (user only); "
-                 "9.self.limit_info - Ask today's usage time (今日已用/上限/剩余); "
-                 "10.self.limit_delay N - Extend usage time N minutes when daily limit reached (再延长N分钟); "
-                 "11.self.screen_off_set N - Set screen-off idle seconds (0=off); "
-                 "12.self.screen_off_now - Turn off screen immediately, voice chat continues; "
-                 "13.self.screen_on_now - Turn screen back on. 亮屏/打开屏幕");
+                 "tools(15): get_device_status, audio_speaker.volume_up, "
+                 "audio_speaker.volume_down, get_system_info, clean_junk, "
+                 "get_mcp_tools, reboot, poweroff, limit_info, limit_delay N, "
+                 "screen_off_now, screen_on_now, play_local_music NAME(播放卡里的歌), "
+                 "stop_music(停止播放), get_music_list(有哪些歌)");
+        return 0;
+    }
+
+    /* ---- SD 卡本地音乐 ---- */
+
+    /* 播放卡里的歌: "self.play_local_music 挪威的森林"
+     * 云端有把参数拼在工具名后缀的既有约定(同 self.limit_delay), 这里同时
+     * 兼容标准 arguments 形式 {"name":"..."}, 两种写法都能吃 */
+    if (strncmp(name, "self.play_local_music", 21) == 0 &&
+        (name[21] == '\0' || name[21] == ' '))
+    {
+        char qbuf[256] = {0};
+        const char *query = NULL;
+
+        if (name[21] == ' ')
+            query = name + 22;
+        if ((!query || query[0] == '\0') && args_json && args_len > 0)
+        {
+            if (find_string(args_json, args_len, "name", qbuf, sizeof(qbuf)))
+                query = qbuf;
+            /* 没带 arguments 时 args_json 就是整条报文, 里面第一个 "name"
+             * 恰好是工具名自己 —— 抓到自己不算查询, 否则会去卡里找一首
+             * 叫 self.play_local_music 的歌 */
+            if (query == qbuf && strncmp(qbuf, "self.", 5) == 0)
+                query = NULL;
+        }
+        if (!query || query[0] == '\0')
+        {
+            snprintf(result, result_size,
+                     "想听哪一首呀? 说\"播放挪威的森林\"这样告诉我就行");
+            return 0;
+        }
+
+        char path[512] = {0};
+        char file[160] = {0};
+        char title[160] = {0};
+        int matches = 0;
+
+        if (card_find_track(query, path, sizeof(path), file, sizeof(file),
+                            &matches) != 0)
+        {
+            snprintf(result, result_size, "卡里没找到\"%s\"这首歌哦", query);
+            PLOG_I("MCP", "play_local_music 未命中: %s", query);
+            return 0;
+        }
+
+        music_title(file, title, sizeof(title));
+        if (platform_music_play(path) != 0)
+        {
+            snprintf(result, result_size,
+                     "找到《%s》了, 可是放不出来, 可能这个格式不支持", title);
+            PLOG_W("MCP", "play_local_music 起播失败: %s", path);
+            return 0;
+        }
+
+        if (matches > 1)
+            snprintf(result, result_size,
+                     "好的, 正在播放《%s》(卡里有%d首相似的)", title, matches);
+        else
+            snprintf(result, result_size, "好的, 正在播放《%s》", title);
+
+        PLOG_I("MCP", "play_local_music: %s (%s) 命中%d首", title, path, matches);
+        return 0;
+    }
+
+    /* 停止音乐: "别唱了/关掉音乐" */
+    if (strcmp(name, "self.stop_music") == 0)
+    {
+        if (!platform_music_is_playing())
+        {
+            snprintf(result, result_size, "现在没有在放歌呀");
+            return 0;
+        }
+        int r = platform_music_stop();
+        snprintf(result, result_size,
+                 r == 0 ? "好的, 音乐停下了" : "没停下来, 我再试试");
+        PLOG_I("MCP", "stop_music: ret=%d", r);
+        return 0;
+    }
+
+    /* 歌单: "你会唱什么歌/有哪些歌" */
+    if (strcmp(name, "self.get_music_list") == 0)
+    {
+        char names[MUSIC_LIST_MAX][96];
+        int total = 0;
+        int n = card_list_tracks(names, MUSIC_LIST_MAX, &total);
+
+        if (total == 0)
+        {
+            snprintf(result, result_size,
+                     "卡里还没有歌哦, 让爸爸妈妈存一些进来吧");
+            return 0;
+        }
+        int len = snprintf(result, result_size, "卡里一共%d首, 比如: ", total);
+        for (int i = 0; i < n; i++)
+        {
+            /* 追加前先记位置: snprintf 返回值 >= 剩余空间说明被截断, 直接
+             * 回滚整条 —— 切在多字节字符中间会产生非法 UTF-8, 云端解析
+             * 失败会直接断连, 宁可少报一首也不能报半截 */
+            int snap = len;
+            int w = snprintf(result + len, result_size - len, "%s%s",
+                             i == 0 ? "" : "、", names[i]);
+            if (w <= 0 || w >= result_size - len)
+            {
+                len = snap;
+                result[len] = '\0';
+                break;
+            }
+            len += w;
+        }
+        PLOG_I("MCP", "get_music_list: total=%d shown=%d", total, n);
         return 0;
     }
 
@@ -745,11 +1153,15 @@ void mcp_handler_process_message(mcp_handler_t *mcp, const char *json, size_t le
                                  "{\"name\":\"self.limit_delay\",\"description\":\"Extend usage N minutes, needs parent enable. 延长时间/再玩N分钟. Append minutes: self.limit_delay 10\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
                                  "{\"name\":\"self.screen_off_now\",\"description\":\"Turn off screen now, voice chat continues. 关屏幕/息屏. Touch wakes screen.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
                                  "{\"name\":\"self.screen_on_now\",\"description\":\"Turn the screen back on after it was turned off. Use when user says 亮屏/打开屏幕/把屏幕点亮.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+                                 "{\"name\":\"self.play_local_music\",\"description\":\"Play a song stored on the device SD card. USE THIS for 播放本地歌曲/听儿歌/放首歌/来一首X/放点音乐. Append the song name after a space: self.play_local_music 挪威的森林\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"song name or a keyword from it\"}}}},"
+                                 "{\"name\":\"self.stop_music\",\"description\":\"Stop the local song currently playing. 停止播放/别唱了/关掉音乐/安静一下\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+                                 "{\"name\":\"self.get_music_list\",\"description\":\"List the songs available on the SD card. 有什么歌/会唱什么歌/歌单/能放哪些歌\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
                                  "{\"name\":\"self.poweroff\",\"description\":\"Shut down device with native animation, for 关机/关闭/不玩了/睡觉. NOT for 重启 (use self.reboot).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"audience\":[\"user\"]}}"
                                  "]}}}",
                                  (long long)id);
                 if (n >= (int)sizeof(json) - 1)
                     PLOG_E("MCP", "tools/list 响应被截断(%d>=%d), JSON 非法!", n, (int)sizeof(json));
+                PLOG_I("MCP", "tools/list 响应 %d 字节", n);
                 mcp->send_json(json, n, mcp->user_data);
             }
         }

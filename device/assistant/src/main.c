@@ -2316,6 +2316,21 @@ static void check_timeouts(app_context_t *app)
  */
 static void process_pending_wakeup(app_context_t *app)
 {
+    int music_stopped = 0;
+
+    /* 音乐打断后的续唤醒: 打断 TTS 那一步的 abort 会让云端直接断开会话
+     * (2026-12-13 实机: Speaking -> Listening 后 2ms 即 Cleaning, 紧跟
+     * [WS] 已断开连接), 于是用户按一次键只得到"音乐停了", 还得再按一次
+     * 才能说话。这里等回到 Idle 后自动补发一次唤醒, 把两步合成一步。 */
+    if (app->pending_rewakeup && state_machine_get_state(&app->sm) == kStateIdle
+        && get_time_ms() - app->last_cleaning_end_time_ms >= POST_CLEANUP_COOLDOWN_MS)
+    {
+        app->pending_rewakeup = 0;
+        app->pending_wakeup = 1;
+        app->pending_wakeup_type = 1;
+        PLOG_I("WAKEUP", "音乐打断后自动续接唤醒");
+    }
+
     /* 先判事件再进闸门: use_limit 拦截含播提示音副作用, 若放在 pending
      * 判定之前, 主循环每轮都评估它, 冷却窗一过就重播——不需要任何唤醒
      * 事件也能无限循环(2026-08-31 循环播放事故, 实测 3.7s 音+8s 窗=11.7s 周期) */
@@ -2340,6 +2355,7 @@ static void process_pending_wakeup(app_context_t *app)
     {
         PLOG_I("WAKEUP", "唤醒打断本地音乐");
         platform_music_stop();
+        music_stopped = 1;
     }
 
     xiaozhi_state_t state = state_machine_get_state(&app->sm);
@@ -2376,6 +2392,10 @@ static void process_pending_wakeup(app_context_t *app)
         {
             audio_precache_start(&app->recorder_mod.precache);
         }
+        /* 这次打断是为了停音乐的话, abort 断开的会话不该让用户再按一次,
+         * 交给 Idle 后的自动续唤醒收尾。 */
+        if (music_stopped)
+            app->pending_rewakeup = 1;
         state_machine_transition(&app->sm, kStateListening);
         return;
     }

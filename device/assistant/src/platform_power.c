@@ -210,14 +210,23 @@ fail_stop:
 /* ---- 本地音乐播放 (SD 卡长音轨) ----
  * 复用上面的 mp_* 符号缓存, 但生命期模型与提示音完全不同: 提示音的监控
  * 线程最多 30s 必退, 播完即 stop+close; 音乐要一直占着 music_player 服务
- * 直到播完或被叫停, 否则每首歌都只能响 30 秒。故这里单独维护"当前曲目"
- * 句柄 + 一条播完监控线程。
+ * 直到播完或被叫停, 否则每首歌都只能响 30 秒。故这里单独维护一条播完
+ * 监控线程。
+ *
+ * 句柄不随曲目来去: music_player 是开机常驻服务(实测 RSS 20MB, 与 launcher
+ * 同批拉起), 句柄首次打开后一直留着, 换曲/停播都只发 mp_stop。之前按曲目
+ * open+close 的写法, 等于每首歌都把一个 20MB 常驻进程杀掉再拉起; 一旦注销
+ * 不彻底, /dev/shm/app_running_list 留条目就会 applib_init EEXIST, 整机都
+ * 得重启(2026-12-13 实机: 语音播歌后进原生播放器卡死)。
  * 红线同上: 只经库函数调用, 绝不发裸 RPC(1001 close 裸发曾致服务死亡)。 */
 
 static volatile int g_music_playing = 0;
 static pthread_mutex_t g_music_mu = PTHREAD_MUTEX_INITIALIZER;
-static void *g_music_mp = NULL; /* 当前曲目 handle, 受 g_music_mu 保护 */
+static void *g_music_mp = NULL; /* 长期保活的句柄, 受 g_music_mu 保护 */
 static char g_music_path[512] = {0};
+/* 播放代号: 每次起播/停止 +1。监控线程只在"代号还是我那一次"时有效,
+ * 用它代替原先的"句柄指针是否被换掉"——因为句柄现在不再换, 一直是同一个 */
+static volatile unsigned g_music_gen = 0;
 
 int platform_music_is_playing(void)
 {
@@ -236,7 +245,7 @@ int platform_music_stop(void)
 
     pthread_mutex_lock(&g_music_mu);
     void *mp = g_music_mp;
-    g_music_mp = NULL; /* 先摘句柄: 监控线程据此判断"已不归我管" */
+    g_music_gen++; /* 监控线程据此判断"已不归我管" */
     g_music_playing = 0;
     g_music_path[0] = '\0';
     pthread_mutex_unlock(&g_music_mu);
@@ -244,15 +253,39 @@ int platform_music_stop(void)
     if (!mp)
         return -1;
 
+    /* 只 mp_stop, 不 mp_close。
+     * music_player 是开机常驻服务(实测 RSS 20MB, 与 launcher 同批拉起),
+     * 而 mp_close 内含 stop_service 会把它整个关掉:
+     *   1) 播完一首歌就杀掉一个 20MB 的常驻进程, 下次使用还要重新拉起;
+     *   2) 一旦因信号或注销不彻底在 /dev/shm/app_running_list 留下条目,
+     *      后续拉起会撞 applib_init EEXIST, 只能整机重启恢复
+     *      (2026-12-13 实测: 语音播歌后进原生播放器直接卡死)。
+     * 故句柄长期保活, 停播只发 stop, 服务与句柄都不动。 */
     s_f_stop(mp);
-    s_f_close(mp); /* 内含 stop_service, music_player 进程随之退出 */
     PLOG_I("PW", "音乐已停止");
     return 0;
 }
 
+/* 取可用句柄: 首次调用 mp_open, 之后一直复用。
+ * 例外: 提示音那条老路径播完会 mp_close, 可能把服务连带关掉, 令本句柄失效;
+ * 故调用方在 set_file 失败时须走到 music_handle_reset() 重开一次。 */
+static void *music_handle_get_locked(void)
+{
+    if (!g_music_mp)
+        g_music_mp = s_f_open();
+    return g_music_mp;
+}
+
+static void music_handle_reset_locked(void)
+{
+    if (g_music_mp)
+        s_f_close(g_music_mp); /* 句柄已失效, 这里 close 只是回收本地资源 */
+    g_music_mp = NULL;
+}
+
 static void *music_monitor_thread(void *arg)
 {
-    void *mp = arg;
+    unsigned my_gen = (unsigned)(size_t)arg;
     int prev = -1;
     int stagnant = 0;
 
@@ -266,12 +299,12 @@ static void *music_monitor_thread(void *arg)
             break;
 
         pthread_mutex_lock(&g_music_mu);
-        if (g_music_mp != mp) /* 已停止或换曲, 句柄不归本线程管了 */
+        if (g_music_gen != my_gen || !g_music_mp) /* 已停止或换曲 */
         {
             pthread_mutex_unlock(&g_music_mu);
             return NULL;
         }
-        int cur = s_f_cur(mp); /* RPC 很短, 持锁调用以避开与 close 的竞争 */
+        int cur = s_f_cur(g_music_mp); /* RPC 很短, 持锁调用以避开与 stop 的竞争 */
         pthread_mutex_unlock(&g_music_mu);
 
         if (cur == prev && cur > 0)
@@ -303,38 +336,36 @@ int platform_music_play(const char *path)
     if (mp_api_resolve() != 0)
         return -1;
 
-    /* 先停旧曲: 同一时刻只允许一路音乐, 否则两路同时出声且旧句柄泄漏 */
+    /* 先停旧曲: 同一时刻只允许一路音乐(只 stop, 不 close, 服务保活) */
     platform_music_stop();
-
-    /* 这里曾经有一句 system("killall music_player")，用来回收原生播放器
-     * 那一路(它的句柄握在 launcher/smart_player 进程里，我们 stop 不到)。
-     * 已删除，原因: SIGTERM 不走 applib 的正常退出流程，
-     * /dev/shm/app_running_list 里会留下 music_player / music_player_mq
-     * 两个脏条目；此后任何进程再想拉起音乐服务都会在 applib_init 撞
-     * EEXIST(errno=17)，只能整机重启才能恢复。
-     * 实机后果(2026-12-13): 语音播过一首歌后，进原生播放器点歌直接卡死。
-     * 结论: 服务进程绝不能用信号杀，宁可留两路叠加的旧问题。 */
-    void *mp = s_f_open();
-    if (!mp)
-    {
-        PLOG_W("PW", "mp_open 失败(音乐): %s", path);
-        return -1;
-    }
 
     /* music_player 的 URL 校验要求 file:// 前缀(M2 §5.3 check_url 家族) */
     char url[1100];
     snprintf(url, sizeof(url), "file://%s", path);
-    if (s_f_set(mp, url) < 0 || s_f_play(mp) < 0)
-    {
-        PLOG_W("PW", "音乐 mp_set_file/mp_play 失败: %s", path);
-        s_f_close(mp);
-        return -1;
-    }
 
     pthread_mutex_lock(&g_music_mu);
-    g_music_mp = mp;
+    void *mp = music_handle_get_locked();
+    int r = mp ? s_f_set(mp, url) : -1;
+    if (r < 0)
+    {
+        /* 句柄可能已被提示音那条老路径的 close 连带作废: 重开一次再试 */
+        music_handle_reset_locked();
+        mp = music_handle_get_locked();
+        r = mp ? s_f_set(mp, url) : -1;
+    }
+    int pr = (r >= 0 && mp) ? s_f_play(mp) : -1;
+    unsigned my_gen = ++g_music_gen;
+    if (r < 0 || pr < 0)
+    {
+        g_music_playing = 0;
+        g_music_path[0] = '\0';
+        pthread_mutex_unlock(&g_music_mu);
+        PLOG_W("PW", "音乐 mp_set_file/mp_play 失败: %s", path);
+        return -1;
+    }
     g_music_playing = 1;
     strncpy(g_music_path, path, sizeof(g_music_path) - 1);
+    g_music_path[sizeof(g_music_path) - 1] = '\0';
     pthread_mutex_unlock(&g_music_mu);
 
     PLOG_I("PW", "音乐起播: %s", path);
@@ -344,7 +375,7 @@ int platform_music_play(const char *path)
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 32 * 1024);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&tid, &attr, music_monitor_thread, mp) != 0)
+    if (pthread_create(&tid, &attr, music_monitor_thread, (void *)(size_t)my_gen) != 0)
     {
         /* 起不来不影响出声, 只是播完不自动回收 —— 用户叫停仍可正常回收 */
         PLOG_W("PW", "音乐监控线程创建失败, 播完需手动停止");

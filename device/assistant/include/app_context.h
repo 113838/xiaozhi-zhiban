@@ -65,6 +65,10 @@ typedef struct app_context_t {
     volatile int pending_key_home;
     volatile int pending_wakeup;
     volatile int pending_wakeup_type;
+    /* 音乐被打断后要不要自动补一次唤醒(见 process_pending_wakeup):
+     * Speaking 中 abort 会让云端直接断开会话, 若不补, 用户按一次键只得到
+     * "音乐停了", 还得再按一次才能说话(2026-12-13 实机)。 */
+    volatile int pending_rewakeup;
     volatile int pending_cleaning_done;
     int running;
     char client_id[64];

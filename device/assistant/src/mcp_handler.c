@@ -430,20 +430,142 @@ static int audio_ext_ok(const char *name)
 }
 
 /* 归一化: 丢掉空白与常见分隔符, ASCII 转小写, 截断到 out_sz-1 */
+/**
+ * @brief 取 UTF-8 首字符的字节长度(用于按字符而不是按字节做比较)
+ */
+static size_t music_utf8_len(unsigned char c)
+{
+    if (c < 0x80)
+        return 1;
+    if ((c & 0xE0) == 0xC0)
+        return 2;
+    if ((c & 0xF0) == 0xE0)
+        return 3;
+    if ((c & 0xF8) == 0xF0)
+        return 4;
+    return 1;
+}
+
+/**
+ * @brief 归一化歌名: 去空白/标点、英文转小写, 用于宽松比对
+ *
+ * 全角标点必须一起剔除: 卡里 "宋冬野 - 斑马，斑马.flac" 的那个逗号是
+ * U+FF0C(EF BC 8C), 只滤半角 "," 的话归一化结果是 "宋冬野斑马，斑马",
+ * 用户说"斑马斑马"永远命中不了(2026-12-13 实机)。
+ */
 static void music_norm(const char *in, char *out, size_t out_sz)
 {
     size_t j = 0;
-    for (const char *p = in; *p && j + 1 < out_sz; p++)
+    const unsigned char *p = (const unsigned char *)in;
+
+    while (*p && j + 4 < out_sz)
     {
-        char c = *p;
-        if (c <= 0x20 || c == '-' || c == '_' || c == '.' || c == ',' ||
-            c == '\'' || c == '(' || c == ')' || c == '[' || c == ']')
+        unsigned int cp;
+        size_t len;
+
+        if (*p < 0x80)
+        {
+            cp = *p;
+            len = 1;
+        }
+        else if ((*p & 0xE0) == 0xC0 && p[1])
+        {
+            cp = ((unsigned int)(*p & 0x1F) << 6) | (p[1] & 0x3F);
+            len = 2;
+        }
+        else if ((*p & 0xF0) == 0xE0 && p[1] && p[2])
+        {
+            cp = ((unsigned int)(*p & 0x0F) << 12) | ((unsigned int)(p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+            len = 3;
+        }
+        else
+        {
+            p += 1;
             continue;
-        if (c >= 'A' && c <= 'Z')
-            c = (char)(c - 'A' + 'a');
-        out[j++] = c;
+        }
+
+        int drop = 0;
+        if (cp <= 0x20)
+            drop = 1;
+        else if (cp < 0x80 && strchr("-_.',()[]", (int)cp))
+            drop = 1;
+        else if (cp == 0x3000)                     /* 全角空格 */
+            drop = 1;
+        else if (cp >= 0x3001 && cp <= 0x3003)     /* 、。〈〉 */
+            drop = 1;
+        else if (cp == 0x300A || cp == 0x300B)     /* 《》 */
+            drop = 1;
+        else if (cp == 0x3010 || cp == 0x3011)     /* 【】 */
+            drop = 1;
+        else if (cp == 0x00B7)                     /* · */
+            drop = 1;
+        else if (cp >= 0x2010 && cp <= 0x2027)     /* — – … “ ” ‘ ’ */
+            drop = 1;
+        else if (cp >= 0xFF01 && cp <= 0xFF20)     /* ！＂＃…～ 全角 ASCII 区 */
+            drop = 1;
+        else if (cp >= 0xFF3B && cp <= 0xFF40)
+            drop = 1;
+        else if (cp >= 0xFF5B && cp <= 0xFF65)     /* －～ 全角收尾 */
+            drop = 1;
+
+        if (!drop)
+        {
+            if (cp >= 'A' && cp <= 'Z')
+                cp = cp - 'A' + 'a';
+            if (len == 1)
+            {
+                out[j++] = (char)cp;
+            }
+            else
+            {
+                memcpy(out + j, p, len);
+                j += len;
+            }
+        }
+        p += len;
     }
     out[j] = '\0';
+}
+
+/**
+ * @brief 近似包含: hay 中是否存在一段与 needle 逐字比较至多差 max_diff 个字符
+ *
+ * 用于同音/近音误听说: 卡里是 "安和桥", 用户说 "安河桥", 直接子串匹配永远
+ * 落空。按字符(不是字节)对齐滑动, 避免 UTF-8 多字节被切碎后误判。
+ */
+static int music_near_match(const char *hay, const char *needle, int max_diff)
+{
+    if (!hay || !needle || needle[0] == '\0')
+        return 0;
+
+    for (const char *p = hay; *p; p += music_utf8_len((unsigned char)*p))
+    {
+        const char *h = p;
+        const char *n = needle;
+        int diff = 0;
+
+        while (*n)
+        {
+            if (*h == '\0')
+            {
+                diff = max_diff + 1;
+                break;
+            }
+            size_t hl = music_utf8_len((unsigned char)*h);
+            size_t nl = music_utf8_len((unsigned char)*n);
+            if (hl != nl || memcmp(h, n, hl) != 0)
+            {
+                if (++diff > max_diff)
+                    break;
+            }
+            h += hl;
+            n += nl;
+        }
+
+        if (diff <= max_diff && *n == '\0')
+            return 1;
+    }
+    return 0;
 }
 
 static void music_scan_dir(const char *dir, int depth, music_search_t *ms)
@@ -482,23 +604,33 @@ static void music_scan_dir(const char *dir, int depth, music_search_t *ms)
         char fn_norm[256];
         music_norm(ent->d_name, fn_norm, sizeof(fn_norm));
 
-        int hit = 0;
+        int exact = 0;
         if (ms->query_raw[0] && strstr(ent->d_name, ms->query_raw))
-            hit = 1;
+            exact = 1;
         else if (ms->query_norm[0] && strstr(fn_norm, ms->query_norm))
-            hit = 1;
-        if (!hit)
+            exact = 1;
+
+        /* 近似一路兜底: 同音字 / 近音误听(卡里"安和桥", 用户说"安河桥")。
+         * 门槛 9 字节 = 3 个汉字, 两字词容错相似度只 50%, 会大面积误命中。 */
+        int near = 0;
+        if (!exact && strlen(ms->query_norm) >= 9)
+            near = music_near_match(fn_norm, ms->query_norm, 1);
+
+        if (!exact && !near)
             continue;
 
         ms->matches++;
 
         /* 排序偏好: 名字越短越可能是正主("挪威的森林.flac" 胜过
-         * "...挪威的森林 现场版 2019.flac"); 以查询打头的再加一档 */
+         * "...挪威的森林 现场版 2019.flac"); 以查询打头的再加一档。
+         * 近似命中整体降一档, 保证精确命中永远优先。 */
         int score = 1000 - (int)strlen(ent->d_name);
         size_t qn = strlen(ms->query_norm);
-        if (qn > 0 && strncmp(fn_norm, ms->query_norm, qn) == 0 &&
+        if (exact && qn > 0 && strncmp(fn_norm, ms->query_norm, qn) == 0 &&
             strlen(fn_norm) - qn <= 8)
             score += 500;
+        if (near)
+            score -= 600;
 
         if (score > ms->best_score)
         {

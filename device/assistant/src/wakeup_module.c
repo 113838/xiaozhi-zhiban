@@ -20,6 +20,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <sys/stat.h> /* chmod */
 
 /* 产品ID，用于DUI平台识别 */
 static char g_product_id[64] = {0};
@@ -287,6 +288,48 @@ static void wakeup_audio_callback(const int16_t *data, int len, void *user_data)
 }
 
 /**
+ * @brief 补齐思必驰授权档案到 /tmp
+ *
+ * 反汇编 asr_engine_init 可见其 auth cfg 固定引用 /tmp/saveprofile.txt:
+ * 读不到就 "sdk auth cfg error" -> "[ASR] check auth error" -> 返回 NULL,
+ * 表现为 wakeup_init 失败、整机只能按键唤醒(2026-12-13 定位)。
+ * /tmp 是 tmpfs 重启即空; 而本进程由 manager 拉起, 时机早于
+ * /var/upgrade/test.sh 钩子, 靠开机脚本补来不及, 故此处自补, 不依赖启动顺序。
+ */
+static void ensure_saved_profile(void)
+{
+    const char *src = "/usr/local/resource/duilite/saveprofile.txt";
+    const char *dst = "/tmp/saveprofile.txt";
+    if (access(dst, R_OK) == 0)
+        return;
+
+    FILE *in = fopen(src, "rb");
+    if (!in)
+    {
+        PLOG_W("WAKEUP", "授权档案不存在: %s", src);
+        return;
+    }
+    FILE *out = fopen(dst, "wb");
+    if (!out)
+    {
+        PLOG_W("WAKEUP", "无法写入 %s", dst);
+        fclose(in);
+        return;
+    }
+    char buf[256];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0)
+    {
+        if (fwrite(buf, 1, n, out) != n)
+            break;
+    }
+    fclose(in);
+    fclose(out);
+    chmod(dst, 0644);
+    PLOG_I("WAKEUP", "已补齐授权档案 %s", dst);
+}
+
+/**
  * @brief 初始化唤醒模块
  *
  * 完成配置加载、动态库加载、ASR引擎初始化和音频回调注册。
@@ -316,6 +359,9 @@ int wakeup_init(wakeup_module_t *mod, audio_dispatcher_t *disp,
     {
         PLOG_W("WAKEUP", "加载配置失败, 部分资源可能缺失");
     }
+
+    /* 引擎读 /tmp/saveprofile.txt 做设备授权校验, 缺了必初始化失败 */
+    ensure_saved_profile();
 
     /* 加载libalooper.so依赖库（非致命） */
     void *alooper_lib = dlopen("libalooper.so", RTLD_NOW | RTLD_GLOBAL);

@@ -306,6 +306,15 @@ int platform_music_play(const char *path)
     /* 先停旧曲: 同一时刻只允许一路音乐, 否则两路同时出声且旧句柄泄漏 */
     platform_music_stop();
 
+    /* 清场: mp_open 是按 handle 隔离的, 原生播放器(文件管理点歌)那一路的
+     * 句柄握在 launcher 进程里, 我们 stop 不到它, 于是两首歌叠着放
+     * (2026-12-13 用户实机: 挪威的森林 + 他自己点开的枯木逢春同时出声)。
+     * 唯一能回收别家实例的办法是让服务进程整体重启, mp_open 内部会重新
+     * start_service 拉起它。mp_close 本身就带 stop_service, 故此动作与
+     * 正常停止同源, 不走异常退出路径, 不会触发 manager 整机重启。 */
+    system("killall music_player 2>/dev/null");
+    usleep(300 * 1000);
+
     void *mp = s_f_open();
     if (!mp)
     {

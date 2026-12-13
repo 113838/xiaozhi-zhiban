@@ -60,6 +60,7 @@
 #include "mcp_handler.h"
 #include "api_server.h"
 #include "app_context.h"
+#include "platform_power.h"
 
 /* 解决某些工具链缺少 __nan 链接符号的问题 */
 int __isnan(double x) { return x != x; }
@@ -2329,6 +2330,17 @@ static void process_pending_wakeup(app_context_t *app)
         return;
     }
     app->pending_wakeup = 0;
+
+    /* 唤醒即收声: 本地音乐在播时, AEC 把音乐当参考信号做 NLMS, 用户说话
+     * 被一并当成回声消掉, 云端 40 秒识别不到一句(2026-12-13 实机日志:
+     * 播歌期间两次 Listening 全部空转超时, [REC] 明明在发流)。后果是
+     * "停止播放"这句话永远送不进云端, stop_music 工具一次都不会被调用。
+     * 按键通道独立于麦克风, 所以在这里先掐音乐, 保证按键真能打断。 */
+    if (platform_music_is_playing())
+    {
+        PLOG_I("WAKEUP", "唤醒打断本地音乐");
+        platform_music_stop();
+    }
 
     xiaozhi_state_t state = state_machine_get_state(&app->sm);
     PLOG_I("WAKEUP", "在 %s 状态处理唤醒, type=%d",

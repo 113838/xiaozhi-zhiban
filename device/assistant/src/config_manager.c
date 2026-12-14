@@ -28,6 +28,45 @@
 /* 平台SDK外部接口：获取键值配置 */
 extern int get_config(const char *key, char *value, int value_size);
 
+/* 内置唤醒词：与 wakeup_module.c 保持一致（61 字节，未超 char[64] 上限） */
+#define DEFAULT_WAKE_WORD "xiao zhi xiao zhi,sheng yin da yi dian,sheng yin xiao yi dian"
+/* 免编译覆盖文件：一行拼音串 */
+#define WAKE_WORD_FILE "/var/upgrade/wake_word.txt"
+
+/**
+ * @brief 加载唤醒词（文件 > 内置常量）
+ *
+ * 不再读 apconfig 的 MAIN_WAKE_WORD：该键在设备上有原厂值，
+ * 读取成功会覆盖代码默认值，导致改默认值无效（2026-12-14 真机定位）。
+ * 真正驱动引擎的是 wakeup_module.c 的同名逻辑，此处仅为日志与热重载对齐。
+ */
+static void cfg_load_wake_word(char *out, int out_size)
+{
+    out[0] = '\0';
+
+    FILE *f = fopen(WAKE_WORD_FILE, "r");
+    if (f)
+    {
+        if (fgets(out, out_size, f))
+        {
+            size_t l = strlen(out);
+            while (l > 0 && (out[l - 1] == '\n' || out[l - 1] == '\r' ||
+                             out[l - 1] == ' ' || out[l - 1] == '\t'))
+                out[--l] = '\0';
+        }
+        fclose(f);
+    }
+
+    /* 超过 63 字节视为无效：引擎侧缓冲只有 64 字节，这里要与 wakeup_module.c 一致，
+     * 否则日志显示的值和引擎实际用的值会不一样 */
+    if (strlen(out) >= 64)
+        out[0] = '\0';
+
+    if (out[0] == '\0')
+        strncpy(out, DEFAULT_WAKE_WORD, out_size - 1);
+    out[out_size - 1] = '\0';
+}
+
 /**
  * @brief 初始化配置管理器
  *        从平台配置中读取唤醒词、阈值、监听模式等
@@ -41,14 +80,8 @@ int config_manager_init(config_manager_t *cfg)
         return -1;
     memset(cfg, 0, sizeof(config_manager_t));
 
-    /* 读取唤醒词配置，未设置则使用默认值（与 wakeup_module.c 保持一致，63 字节内） */
-    if (get_config("MAIN_WAKE_WORD", cfg->wake_word, sizeof(cfg->wake_word)) != 0 ||
-        cfg->wake_word[0] == '\0')
-    {
-        strncpy(cfg->wake_word,
-                "xiao zhi xiao zhi,sheng yin da yi dian,sheng yin xiao yi dian",
-                sizeof(cfg->wake_word) - 1);
-    }
+    /* 唤醒词：文件 > 内置常量（原因见 cfg_load_wake_word 注释） */
+    cfg_load_wake_word(cfg->wake_word, sizeof(cfg->wake_word));
     PLOG_I("CFG", "唤醒词: %s", cfg->wake_word);
 
     /* 读取唤醒阈值配置 */
@@ -482,15 +515,9 @@ int config_manager_reload(config_manager_t *cfg)
 
     int changed = 0;
 
-    /* 重新加载唤醒词 */
+    /* 重新加载唤醒词（文件 > 常量，与启动路径一致） */
     char new_wake_word[256] = {0};
-    if (get_config("MAIN_WAKE_WORD", new_wake_word, sizeof(new_wake_word)) != 0 ||
-        new_wake_word[0] == '\0')
-    {
-        strncpy(new_wake_word,
-                "xiao zhi xiao zhi,sheng yin da yi dian,sheng yin xiao yi dian",
-                sizeof(new_wake_word) - 1);
-    }
+    cfg_load_wake_word(new_wake_word, sizeof(new_wake_word));
     if (strcmp(cfg->wake_word, new_wake_word) != 0)
     {
         PLOG_I("CFG", "唤醒词变更: [%s] -> [%s]", cfg->wake_word, new_wake_word);

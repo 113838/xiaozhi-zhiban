@@ -99,57 +99,6 @@ static int resolve_resource_path(char *path, int path_size)
 }
 
 /**
- * @brief 从文件加载唤醒词拼音串
- *
- * 唤醒词以拼音列表形式交给 duilite 引擎打分，wakeup.bin 只提供声学模型、
- * 不绑定具体词，因此换词只需换这串拼音。放文件里做的目的是免重新编译：
- * 把一行拼音写进 /var/upgrade/wake_word.txt 再重启 sair 即可生效。
- *
- * 为什么不再读平台 apconfig 的 MAIN_WAKE_WORD：该键在设备上确实有值
- * (原厂"zhi ban zhi ban"…)，get_config 成功返回后代码里的默认串被完全绕过，
- * 导致改默认值无效(2026-12-14 真机定位)。配置由原厂写入且无 UI 可改，
- * 故改为【文件 > 内置常量】，把控制权收回本项目。
- *
- * @param path     候选文件路径
- * @param out      输出缓冲
- * @param out_size 缓冲大小（必须 >= 拼音串长度+1）
- * @return 0=成功，-1=无文件/空/超长
- */
-static int load_wake_word_file(const char *path, char *out, int out_size)
-{
-    FILE *f = fopen(path, "rb");
-    if (!f)
-        return -1;
-
-    char buf[192];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    buf[n] = '\0';
-
-    /* 去掉 UTF-8 BOM，避免记事本保存的文件带 EF BB BF */
-    char *p = buf;
-    if (n >= 3 && (unsigned char)p[0] == 0xEF &&
-        (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF)
-        p += 3;
-
-    /* 去首尾空白与换行 */
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
-        p++;
-    size_t len = strlen(p);
-    while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t' ||
-                       p[len - 1] == '\r' || p[len - 1] == '\n'))
-        p[--len] = '\0';
-
-    /* 超长直接拒绝而不是截断：截断会产生半个音节，引擎行为不可预期 */
-    if (len == 0 || len >= (size_t)out_size)
-        return -1;
-
-    strncpy(out, p, out_size - 1);
-    out[out_size - 1] = '\0';
-    return 0;
-}
-
-/**
  * @brief 加载唤醒模块配置
  *
  * 从系统配置中读取产品ID、唤醒词、阈值、资源路径等参数，
@@ -172,29 +121,14 @@ static int load_config(void)
     ret = get_config("DUI_AI_DEVICE_ID", g_device_id, sizeof(g_device_id));
     (void)ret;
 
-    /* 唤醒词: 文件 > 内置常量（不再以 apconfig 的 MAIN_WAKE_WORD 为准，
-     * 原因见 load_wake_word_file 注释）。仍探一次该键并打日志，
-     * 便于日后一眼看出"是不是平台配置又把它覆盖了"。 */
+    /* 读取主唤醒词，缺失时使用默认唤醒词集合 */
+    ret = get_config("MAIN_WAKE_WORD", g_main_wake_word, sizeof(g_main_wake_word));
+    if (ret < 0 || g_main_wake_word[0] == '\0')
     {
-        char probe[64] = {0};
-        int pr = get_config("MAIN_WAKE_WORD", probe, sizeof(probe));
-        PLOG_I("WAKEUP", "apconfig MAIN_WAKE_WORD ret=%d val=[%.32s]", pr, probe);
-    }
-
-    if (load_wake_word_file("/var/upgrade/wake_word.txt", g_main_wake_word,
-                            sizeof(g_main_wake_word)) == 0)
-    {
-        PLOG_I("WAKEUP", "唤醒词(文件 /var/upgrade/wake_word.txt): %s", g_main_wake_word);
-    }
-    else
-    {
-        /* 硬约束: g_main_wake_word 与 asr_cfg.main_wake_word 均为 char[64]，
-         * 拼音串必须 <= 63 字节，否则尾部被静默截断（旧串曾残留半个 "tin"）。
-         * 当前 61 字节。 */
         strncpy(g_main_wake_word,
-                "xiao zhi xiao zhi,sheng yin da yi dian,sheng yin xiao yi dian",
+                "zhi ban zhi ban,sheng yin da yi dian,sheng yin xiao yi dian,"
+                "ting zhi bo fang,ji xu bo fang,shang yi shou,xia yi shou,ni hao zhi dao",
                 sizeof(g_main_wake_word) - 1);
-        PLOG_I("WAKEUP", "唤醒词(内置): %s", g_main_wake_word);
     }
 
     /* 读取主唤醒词阈值，缺失时使用默认0.5 */

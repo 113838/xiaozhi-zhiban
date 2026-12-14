@@ -121,13 +121,17 @@ static int load_config(void)
     ret = get_config("DUI_AI_DEVICE_ID", g_device_id, sizeof(g_device_id));
     (void)ret;
 
-    /* 读取主唤醒词，缺失时使用默认唤醒词集合 */
+    /* 读取主唤醒词，缺失时使用默认值
+     * 唤醒词以拼音列表形式交给 duilite 引擎打分（wakeup.bin 只提供声学模型，
+     * 不绑定具体词），改这里即等于换唤醒词，无需替换资源文件。
+     * 硬约束: g_main_wake_word 与 asr_cfg.main_wake_word 均为 char[64]，
+     * 拼音串超 63 字节会被 strncpy 静默截断。旧串 130+ 字节，
+     * 实测只有前 2.5 个词真正下发，尾部残留半个 "tin" 残词，故精简至此（61 字节）。 */
     ret = get_config("MAIN_WAKE_WORD", g_main_wake_word, sizeof(g_main_wake_word));
     if (ret < 0 || g_main_wake_word[0] == '\0')
     {
         strncpy(g_main_wake_word,
-                "zhi ban zhi ban,sheng yin da yi dian,sheng yin xiao yi dian,"
-                "ting zhi bo fang,ji xu bo fang,shang yi shou,xia yi shou,ni hao zhi dao",
+                "xiao zhi xiao zhi,sheng yin da yi dian,sheng yin xiao yi dian",
                 sizeof(g_main_wake_word) - 1);
     }
 

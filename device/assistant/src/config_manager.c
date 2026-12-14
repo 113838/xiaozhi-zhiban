@@ -41,13 +41,12 @@ int config_manager_init(config_manager_t *cfg)
         return -1;
     memset(cfg, 0, sizeof(config_manager_t));
 
-    /* 读取唤醒词配置，未设置则使用默认值 */
+    /* 读取唤醒词配置，未设置则使用默认值（与 wakeup_module.c 保持一致，63 字节内） */
     if (get_config("MAIN_WAKE_WORD", cfg->wake_word, sizeof(cfg->wake_word)) != 0 ||
         cfg->wake_word[0] == '\0')
     {
         strncpy(cfg->wake_word,
-                "zhi ban zhi ban,sheng yin da yi dian,sheng yin xiao yi dian,"
-                "ting zhi bo fang,ji xu bo fang,shang yi shou,xia yi shou,ni hao zhi dao",
+                "xiao zhi xiao zhi,sheng yin da yi dian,sheng yin xiao yi dian",
                 sizeof(cfg->wake_word) - 1);
     }
     PLOG_I("CFG", "唤醒词: %s", cfg->wake_word);
@@ -489,8 +488,7 @@ int config_manager_reload(config_manager_t *cfg)
         new_wake_word[0] == '\0')
     {
         strncpy(new_wake_word,
-                "zhi ban zhi ban,sheng yin da yi dian,sheng yin xiao yi dian,"
-                "ting zhi bo fang,ji xu bo fang,shang yi shou,xia yi shou,ni hao zhi dao",
+                "xiao zhi xiao zhi,sheng yin da yi dian,sheng yin xiao yi dian",
                 sizeof(new_wake_word) - 1);
     }
     if (strcmp(cfg->wake_word, new_wake_word) != 0)
